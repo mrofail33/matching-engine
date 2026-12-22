@@ -57,10 +57,10 @@ Range over five benchmark runs on a Ryzen 5 5600X, in an Ubuntu 24.04 Docker con
 
 | | Commands per second |
 |---|---|
-| Order book alone | 9.4M to 9.6M |
-| Through the queue and matching thread | 6.6M to 7.1M |
+| Order book alone | 8.4M to 9.3M |
+| Through the queue and matching thread | 6.4M to 6.7M |
 
-On one thread, a command took 80 to 90 ns at the median and 500 to 750 ns at the 99th percentile, including timer overhead. FIX parsing is not part of these figures.
+On one thread, a command took 80 to 90 ns at the median and 520 to 610 ns at the 99th percentile, including timer overhead. FIX parsing is not part of these figures.
 
 ## Limits
 
