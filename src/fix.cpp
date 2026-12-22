@@ -57,13 +57,14 @@ struct Fields {
 
 }  // namespace
 
-std::variant<Command, ParseError> parse(std::string_view message) {
+std::variant<std::string_view, ParseError> checked_body(std::string_view message) {
     // Frame: 8=FIX.4.2 | 9=<body length> | <body> | 10=<checksum> |
     constexpr std::string_view kBegin = "8=FIX.4.2\x01" "9=";
     constexpr std::size_t kTrailer = 7;  // "10=nnn" plus delimiter.
     if (!message.starts_with(kBegin) || message.back() != kSoh) return ParseError::Malformed;
 
     const auto length_end = message.find(kSoh, kBegin.size());
+    if (length_end == std::string_view::npos) return ParseError::Malformed;
     const std::size_t body_start = length_end + 1;
     if (message.size() < body_start + kTrailer) return ParseError::Malformed;
 
@@ -77,6 +78,13 @@ std::variant<Command, ParseError> parse(std::string_view message) {
     if (!length || *length != body.size()) return ParseError::BadBodyLength;
     if (trailer.substr(3, 3) != checksum_text(checked)) return ParseError::BadChecksum;
 
+    return body;
+}
+
+std::variant<Command, ParseError> parse(std::string_view message) {
+    const auto decoded = checked_body(message);
+    if (const auto* error = std::get_if<ParseError>(&decoded)) return *error;
+    const auto body = std::get<std::string_view>(decoded);
     Fields fields;
     for (std::size_t start = 0; start < body.size();) {
         const auto end = body.find(kSoh, start);
@@ -157,7 +165,7 @@ std::string frame(std::string_view body) {
     return message;
 }
 
-std::string execution_report(const Event& event) {
+std::string execution_body(const Event& event) {
     std::string body = "35=8";
     const auto add = [&body](int tag, const std::string& value) {
         body += kSoh;
@@ -188,7 +196,11 @@ std::string execution_report(const Event& event) {
         }
     }
     body += kSoh;
-    return frame(body);
+    return body;
+}
+
+std::string execution_report(const Event& event) {
+    return frame(execution_body(event));
 }
 
 std::string_view to_string(ParseError error) {

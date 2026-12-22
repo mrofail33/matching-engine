@@ -28,14 +28,42 @@ target_link_libraries(matching_engine PRIVATE engine)
 add_executable(engine_bench bench/bench.cpp)
 target_link_libraries(engine_bench PRIVATE engine)
 
-include(FetchContent)
-FetchContent_Declare(googletest
-  GIT_REPOSITORY https://github.com/google/googletest.git
-  GIT_TAG v1.15.2)
-FetchContent_MakeAvailable(googletest)
+include(CTest)
+option(BUILD_GATEWAY "Build the Linux FIX demo with PostgreSQL recovery" OFF)
+option(TEST_GATEWAY_DB "Run the TCP tests in disposable local PostgreSQL databases" OFF)
 
-enable_testing()
-add_executable(engine_tests tests/order_book_test.cpp tests/fix_test.cpp tests/concurrency_test.cpp)
-target_link_libraries(engine_tests PRIVATE engine GTest::gtest_main)
-include(GoogleTest)
-gtest_discover_tests(engine_tests)
+add_library(fix_wire src/wire.cpp)
+target_link_libraries(fix_wire PUBLIC engine)
+target_compile_options(fix_wire PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror)
+
+if(BUILD_GATEWAY)
+  find_package(PostgreSQL REQUIRED)
+  add_executable(fix_gateway src/gateway.cpp src/journal.cpp src/session.cpp)
+  target_compile_options(fix_gateway PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror)
+  target_link_libraries(fix_gateway PRIVATE fix_wire PostgreSQL::PostgreSQL)
+endif()
+
+if(BUILD_TESTING)
+  find_package(GTest QUIET)
+  if(NOT GTest_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(googletest
+      GIT_REPOSITORY https://github.com/google/googletest.git
+      GIT_TAG v1.15.2)
+    FetchContent_MakeAvailable(googletest)
+  endif()
+  add_executable(engine_tests tests/order_book_test.cpp tests/fix_test.cpp
+    tests/concurrency_test.cpp tests/wire_test.cpp)
+  target_link_libraries(engine_tests PRIVATE fix_wire GTest::gtest_main)
+  include(GoogleTest)
+  gtest_discover_tests(engine_tests DISCOVERY_MODE PRE_TEST)
+  if(TEST_GATEWAY_DB)
+    if(NOT BUILD_GATEWAY)
+      message(FATAL_ERROR "TEST_GATEWAY_DB requires BUILD_GATEWAY")
+    endif()
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME gateway_integration
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/gateway_test.py $<TARGET_FILE:fix_gateway>)
+    set_tests_properties(gateway_integration PROPERTIES TIMEOUT 120 LABELS integration)
+  endif()
+endif()

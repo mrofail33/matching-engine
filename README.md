@@ -1,67 +1,90 @@
-# Matching Engine
+# C++20 matching engine
 
-A limit order book and matching engine in C++20 for Linux. Orders arrive as FIX 4.2 messages, cross a lock-free queue to a dedicated matching thread, and come back as execution reports.
+A Linux limit order book with two entry points. The command-line engine runs matching on a dedicated thread. The optional TCP gateway uses the same book and saves orders and execution reports in PostgreSQL before replying.
 
-Built with AI assistance.
+**Recovery test.** In a seeded run, the gateway processed 1,000 synthetic order requests across four forced process restarts. All 1,713 execution reports matched an uninterrupted command-line run after stripping transport headers. [Read the test](tests/gateway_test.py) or [walk through a client incident](docs/client-support.md).
 
-## Run it
+Built with AI assistance. This single-instrument simulator is for local experiments.
+
+## Run the in-memory engine
+
+On Debian or Ubuntu, install a C++20 compiler, CMake 3.20 or newer and GoogleTest. CMake can fetch GoogleTest if it is missing. A build with `-DBUILD_TESTING=OFF` needs no test framework.
 
 ```bash
-sudo apt install build-essential cmake git
-cmake -S . -B build && cmake --build build -j
+sudo apt install build-essential cmake git libgtest-dev
+cmake -S . -B build
+cmake --build build -j2
 ctest --test-dir build --output-on-failure
 ./build/matching_engine < examples/session.txt
 ./build/engine_bench
 ```
 
-On Windows, start Docker Desktop and open a Linux shell in this folder, then run the commands above without `sudo` (run `apt update` first):
+The CLI accepts one order per line, using pipes in place of FIX delimiters. It adds framing when a line begins with `35=`. The parser passes commands to the matching thread using a bounded single-producer, single-consumer queue. Only the matching thread changes the book.
 
-```powershell
-docker run --rm -it -v "${PWD}:/app" -w /app ubuntu:24.04 bash
+## Try the TCP gateway
+
+Use Linux, Python 3.9+ and a local PostgreSQL instance. The following test command uses Debian's `pg_virtualenv` to create and remove a disposable cluster. Run it as a regular user. If you already have a dedicated test cluster, use its libpq environment variables and omit `pg_virtualenv`. The database role needs permission to create test databases.
+
+```bash
+sudo apt install postgresql postgresql-client postgresql-common libpq-dev python3
+cmake -S . -B build-db -DBUILD_GATEWAY=ON -DTEST_GATEWAY_DB=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build-db -j2
+pg_virtualenv ctest --test-dir build-db -V --output-on-failure
 ```
 
-## How it works
+To see the reconnect example, start a fresh temporary cluster and gateway in one terminal.
 
-```
-FIX text -> parser -> SPSC queue -> matching thread (OrderBook) -> execution reports
-            (input thread)          (sole owner of the book)
+```bash
+pg_virtualenv bash -ec 'createdb engine_demo && PGDATABASE=engine_demo ./build-db/fix_gateway 9876'
 ```
 
-- **Price-time priority.** Best price trades first; at the same price, the oldest order trades first. Trades execute at the resting order's price.
-- **Order types.** Limit, market, immediate-or-cancel and fill-or-kill, plus cancel and replace requests.
-- **Replace rules.** Lowering the quantity at the same price keeps an order's place in line. Changing the price or raising the quantity sends it to the back, and it may trade immediately.
-- **Prices are integer cents**, so comparisons are exact.
-- **One thread owns the book.** The book needs no locks; only the queue is shared.
+In another terminal run `python3 examples/fix_client.py 9876`. The client posts a 100-share offer, reconnects, requests its original report, buys 40 shares and cancels the remaining 60. Stop the server with Ctrl+C. Start a fresh cluster to repeat this exact example.
+
+For persistent runs, set `PGDATABASE` to a dedicated local database and run `./build-db/fix_gateway 9876`. The server creates schema `me_demo`, takes a PostgreSQL advisory lock and prints the next sequence numbers after recovery. Restart it with the same database to retain orders. Use port 0 to choose a free port.
+
+## How the book works
+
+- **Price-time priority.** The best price trades first. At the same price, the oldest order goes first. The resting order sets the trade price.
+- **Order types.** Limit, market, immediate-or-cancel, fill-or-kill, cancel and limit replace.
+- **Replacements.** Reducing size at the same price preserves priority. Increasing size or changing price re-enters the order. This can cause an immediate trade.
+- **Data structures.** Two ordered maps store price levels in integer cents. Each level has a FIFO list. A hash table maps order IDs to list iterators.
 
 | Operation | Cost |
 |---|---|
-| Best bid or ask | O(1) |
-| Add an order | O(log price levels) |
-| Cancel an order | O(1) lookup, plus O(log price levels) to find its level |
-| Each fill | O(1) average |
-| Fill-or-kill check | O(price levels scanned) |
+| Read best bid or ask | O(1) |
+| Insert at a price level | O(log price levels) |
+| Cancel | O(1) average ID lookup plus O(log price levels) to find the level |
+| Match one resting order | O(1) average |
+| Check fill-or-kill liquidity | O(price levels scanned) |
 
-## Tests
+## What survives a crash
 
-30 tests, including one that replays 100,000 random commands of every type (20 seeds) against a slow, simple reference book and compares every event. The suite also passes under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer:
+The gateway has one event loop and one order book owner. It calls the book synchronously so that every commit corresponds to a single command. The original threaded CLI remains available for in-memory workloads.
 
-```bash
-cmake -S . -B build-tsan -DSANITIZE=thread && cmake --build build-tsan -j && ctest --test-dir build-tsan
-```
+1. The gateway validates a complete FIX frame and checks the incoming sequence.
+2. The book produces events. One PostgreSQL transaction stores the command, its reports and the next sequence numbers.
+3. After the commit, the gateway sends reports. A failed database operation stops the process. A failed socket write leaves committed reports available for replay.
+4. On restart, the server rebuilds the book from the ordered journal and compares regenerated event bodies with the saved reports. It refuses to serve if they disagree.
 
-If ThreadSanitizer stops with "unexpected memory mapping", run `sudo sysctl vm.mmap_rnd_bits=28` first. Some newer kernels need it with GCC 13.
+See the [session profile and recovery guide](docs/client-support.md) for duplicate handling, replay, failure modes and debugging commands.
+
+## Tests and measurements
+
+- **40 GoogleTest cases** include a 100,000-command comparison against a simple reference model, concurrent delivery, FIX parsing, fragmentation, checksums and replay headers.
+- **14 Python integration tests** open real loopback TCP connections and use separate PostgreSQL databases. CTest lists this group as one test. Cases include an interrupted transaction, duplicate delivery, a missing acknowledgment, a corrupt journal and restart recovery.
+- [Verification notes](docs/client-support.md#verification) describe the sanitizer, Valgrind and GDB checks.
 
 ## Performance
 
-Range over five benchmark runs on a Ryzen 5 5600X, in an Ubuntu 24.04 Docker container on Windows (GCC 13, Release build). Each run replays 2 million commands. Your numbers will differ.
+The original in-memory benchmark used an AMD Ryzen 5 5600X, GCC 13 and an Ubuntu 24.04 Docker container on Windows. Each run replayed two million prepared commands. These ranges cover five runs and exclude FIX parsing, networking and database writes.
 
-| | Commands per second |
+| Measured path | Commands per second |
 |---|---|
 | Order book alone | 8.4M to 9.3M |
-| Through the queue and matching thread | 6.4M to 6.7M |
+| Queue and matching thread | 6.4M to 6.7M |
 
-On one thread, a command took 80 to 90 ns at the median and 520 to 610 ns at the 99th percentile, including timer overhead. FIX parsing is not part of these figures.
+The single-thread median was 80 to 90 ns and the 99th percentile was 520 to 610 ns, including timer overhead. The durable gateway performs a database transaction per request and has different performance characteristics.
 
-## Limits
+## Scope
 
-In a replace, the quantity is the new open quantity, not the FIX total including earlier fills. One instrument, no persistence, no network layer, and no FIX session handling (logon, heartbeats, resends). Order IDs must be numeric, and an ID can be reused once its order is closed. Execution reports carry a simplified set of fields.
+The server binds to IPv4 loopback and serves one active client. It implements a documented subset of FIX 4.2 with simplified reports, numeric order IDs, one instrument and no TLS or authentication. Use synthetic data only. A replace quantity means the new open quantity. A closed order ID can be reused. Recovery replays the full history in memory. There is no broker connection, live trading or automated failover.
