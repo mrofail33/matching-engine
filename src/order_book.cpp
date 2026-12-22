@@ -4,10 +4,20 @@
 #include <iterator>
 
 namespace me {
+namespace {
+
+bool acceptable(const NewOrder& order, Price price) {
+    if (order.type == OrderType::Market) return true;
+    return order.side == Side::Buy ? price <= order.price : price >= order.price;
+}
+
+}  // namespace
 
 void OrderBook::apply(const Command& command, std::vector<Event>& out) {
     if (const auto* order = std::get_if<NewOrder>(&command)) {
         submit(*order, out);
+    } else if (const auto* request = std::get_if<ReplaceOrder>(&command)) {
+        replace(*request, out);
     } else {
         cancel(std::get<CancelOrder>(command).id, out);
     }
@@ -24,9 +34,16 @@ void OrderBook::submit(const NewOrder& order, std::vector<Event>& out) {
 
     out.push_back({.type = EventType::Accepted, .order_id = order.id, .side = order.side,
                    .price = order.price, .quantity = order.quantity});
+    execute(order, out);
+}
 
-    const Quantity remaining =
-        order.side == Side::Buy ? match(order, asks_, out) : match(order, bids_, out);
+void OrderBook::execute(const NewOrder& order, std::vector<Event>& out) {
+    Quantity remaining = order.quantity;
+    const bool killed = order.type == OrderType::Fok &&
+                        !(order.side == Side::Buy ? can_fill(order, asks_) : can_fill(order, bids_));
+    if (!killed) {
+        remaining = order.side == Side::Buy ? match(order, asks_, out) : match(order, bids_, out);
+    }
     if (remaining == 0) return;
 
     if (order.type == OrderType::Limit) {
@@ -55,6 +72,50 @@ void OrderBook::cancel(OrderId id, std::vector<Event>& out) {
                    .price = location.price, .quantity = remaining});
 }
 
+void OrderBook::replace(const ReplaceOrder& request, std::vector<Event>& out) {
+    auto reject = [&](RejectReason reason) {
+        out.push_back({.type = EventType::Rejected, .order_id = request.new_id, .resting_id = request.id,
+                       .price = request.price, .quantity = request.quantity, .reason = reason});
+    };
+    // Validate everything first, so a rejected replace leaves the order untouched.
+    const auto it = index_.find(request.id);
+    if (it == index_.end()) return reject(RejectReason::UnknownOrder);
+    if (request.quantity == 0) return reject(RejectReason::InvalidQuantity);
+    if (request.price <= 0) return reject(RejectReason::InvalidPrice);
+    if (request.new_id != request.id && index_.contains(request.new_id)) return reject(RejectReason::DuplicateId);
+
+    const Location location = it->second;
+    out.push_back({.type = EventType::Replaced, .order_id = request.new_id, .resting_id = request.id,
+                   .side = location.side, .price = request.price, .quantity = request.quantity});
+    index_.erase(it);
+
+    RestingOrder& resting = *location.position;
+    if (request.price == location.price && request.quantity <= resting.remaining) {
+        Level& level = location.side == Side::Buy ? bids_.at(location.price) : asks_.at(location.price);
+        level.total -= resting.remaining - request.quantity;
+        resting = {request.new_id, request.quantity};
+        index_.emplace(request.new_id, location);
+        return;
+    }
+    if (location.side == Side::Buy) {
+        remove(location, bids_);
+    } else {
+        remove(location, asks_);
+    }
+    execute({request.new_id, location.side, OrderType::Limit, request.price, request.quantity}, out);
+}
+
+template <typename Levels>
+bool OrderBook::can_fill(const NewOrder& order, const Levels& opposite) {
+    std::uint64_t available = 0;
+    for (const auto& [price, level] : opposite) {
+        if (!acceptable(order, price)) break;
+        available += level.total;
+        if (available >= order.quantity) return true;
+    }
+    return false;
+}
+
 template <typename Levels>
 Quantity OrderBook::match(const NewOrder& order, Levels& opposite, std::vector<Event>& out) {
     Quantity remaining = order.quantity;
@@ -64,9 +125,7 @@ Quantity OrderBook::match(const NewOrder& order, Levels& opposite, std::vector<E
         const Price price = best->first;
         Level& level = best->second;
 
-        const bool crosses = order.type == OrderType::Market ||
-                             (order.side == Side::Buy ? price <= order.price : price >= order.price);
-        if (!crosses) break;
+        if (!acceptable(order, price)) break;
 
         while (remaining > 0 && !level.orders.empty()) {
             RestingOrder& resting = level.orders.front();

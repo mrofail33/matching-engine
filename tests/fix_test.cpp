@@ -39,6 +39,20 @@ TEST(Fix, ParsesMarketIocAndCancel) {
     EXPECT_EQ(std::get<CancelOrder>(std::get<Command>(cancel)).id, 1U);
 }
 
+TEST(Fix, ParsesFillOrKillAndReplace) {
+    const auto fok = parse_body("35=D|11=1|54=1|38=5|40=2|44=10|59=4|");
+    EXPECT_EQ(std::get<NewOrder>(std::get<Command>(fok)).type, OrderType::Fok);
+
+    const auto result = parse_body("35=G|11=2|41=1|54=1|38=7|40=2|44=10.50|");
+    const auto& replace = std::get<ReplaceOrder>(std::get<Command>(result));
+    EXPECT_EQ(replace.id, 1U);
+    EXPECT_EQ(replace.new_id, 2U);
+    EXPECT_EQ(replace.price, 1050);
+    EXPECT_EQ(replace.quantity, 7U);
+    expect_error(parse_body("35=G|11=2|41=1|38=7|"), ParseError::MissingField);
+    expect_error(parse_body("35=G|11=2|41=1|38=7|40=1|44=10|"), ParseError::InvalidValue);
+}
+
 TEST(Fix, ParsesPriceForms) {
     const auto price = [](const std::string& text) {
         return std::get<NewOrder>(std::get<Command>(parse_body("35=D|11=1|54=1|38=1|40=2|44=" + text + "|"))).price;

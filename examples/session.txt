@@ -5,3 +5,9 @@
 # Cancel what is left of order 2, then try to cancel it again.
 35=F|11=4|41=2
 35=F|11=5|41=2
+# Rest 100 at 102.00. A fill-or-kill for 150 cancels; one for 60 fills.
+35=D|11=6|54=2|38=100|40=2|44=102.00
+35=D|11=7|54=1|38=150|40=2|44=102.00|59=4
+35=D|11=8|54=1|38=60|40=2|44=102.00|59=4
+# Reprice what is left of order 6; it is now order 9.
+35=G|11=9|41=6|54=2|38=40|40=2|44=101.50

@@ -19,7 +19,8 @@ enum class ParseError {
     UnsupportedMessage,
 };
 
-// Parses a FIX 4.2 NewOrderSingle (35=D) or OrderCancelRequest (35=F).
+// Parses a FIX 4.2 NewOrderSingle (35=D), OrderCancelRequest (35=F) or
+// OrderCancelReplaceRequest (35=G, limit orders only).
 // ClOrdID must be numeric in this engine; prices allow up to two decimals.
 [[nodiscard]] std::variant<Command, ParseError> parse(std::string_view message);
 

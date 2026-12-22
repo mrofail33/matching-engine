@@ -24,6 +24,10 @@ public:
     void submit(const NewOrder& order, std::vector<Event>& out);
     void cancel(OrderId id, std::vector<Event>& out);
 
+    // Lowering the quantity at the same price keeps time priority. Any other
+    // change sends the order to the back of the queue, and it may trade.
+    void replace(const ReplaceOrder& request, std::vector<Event>& out);
+
     [[nodiscard]] std::optional<Price> best_bid() const;
     [[nodiscard]] std::optional<Price> best_ask() const;
     [[nodiscard]] std::uint64_t quantity_at(Side side, Price price) const;
@@ -51,6 +55,13 @@ private:
         Price price;
         std::list<RestingOrder>::iterator position;
     };
+
+    // Matches an already validated order, then rests or cancels the remainder.
+    void execute(const NewOrder& order, std::vector<Event>& out);
+
+    // Whether `opposite` holds enough acceptable quantity to fill all of `order`.
+    template <typename Levels>
+    static bool can_fill(const NewOrder& order, const Levels& opposite);
 
     template <typename Levels>
     Quantity match(const NewOrder& order, Levels& opposite, std::vector<Event>& out);

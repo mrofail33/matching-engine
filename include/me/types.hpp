@@ -15,6 +15,7 @@ enum class OrderType : std::uint8_t {
     Limit,   // Rests on the book if it does not fully fill.
     Market,  // Fills at any price; the remainder is cancelled.
     Ioc,     // Immediate-or-cancel: fills up to its limit price, then cancels.
+    Fok,     // Fill-or-kill: fills completely at once, or cancels without trading.
 };
 
 struct NewOrder {
@@ -29,16 +30,24 @@ struct CancelOrder {
     OrderId id{};
 };
 
-using Command = std::variant<NewOrder, CancelOrder>;
+// Changes a resting order. `quantity` is the new open quantity.
+struct ReplaceOrder {
+    OrderId id{};      // The order being replaced.
+    OrderId new_id{};  // Its ID from now on; may equal `id`.
+    Price price{};
+    Quantity quantity{};
+};
 
-enum class EventType : std::uint8_t { Accepted, Trade, Cancelled, Rejected };
+using Command = std::variant<NewOrder, CancelOrder, ReplaceOrder>;
+
+enum class EventType : std::uint8_t { Accepted, Trade, Cancelled, Rejected, Replaced };
 
 enum class RejectReason : std::uint8_t { None, DuplicateId, InvalidQuantity, InvalidPrice, UnknownOrder };
 
 struct Event {
     EventType type{};
     OrderId order_id{};    // For trades, the incoming (aggressor) order.
-    OrderId resting_id{};  // Trades only.
+    OrderId resting_id{};  // Trades: the resting order. Replaces: the previous ID.
     Side side{Side::Buy};  // Side of order_id.
     Price price{};         // Trades execute at the resting order's price.
     Quantity quantity{};   // Traded, accepted or cancelled quantity.

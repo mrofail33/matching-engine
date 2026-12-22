@@ -24,6 +24,11 @@ protected:
         book.cancel(id, events);
         return events;
     }
+    std::vector<Event> replace(const ReplaceOrder& request) {
+        std::vector<Event> events;
+        book.replace(request, events);
+        return events;
+    }
     OrderBook book;
 };
 
@@ -119,6 +124,63 @@ TEST_F(OrderBookTest, RejectsInvalidOrders) {
     EXPECT_EQ(book.open_orders(), 1U);
 }
 
+TEST_F(OrderBookTest, FokFillsCompletelyAcrossLevels) {
+    submit(limit(1, Side::Sell, 10000, 5));
+    submit(limit(2, Side::Sell, 10100, 5));
+    const auto events = submit({3, Side::Buy, OrderType::Fok, 10100, 10});
+    ASSERT_EQ(events.size(), 3U);
+    EXPECT_EQ(events[2].type, EventType::Trade);
+    EXPECT_EQ(book.open_orders(), 0U);
+}
+
+TEST_F(OrderBookTest, FokCancelsWithoutTradingWhenShort) {
+    submit(limit(1, Side::Sell, 10000, 5));
+    submit(limit(2, Side::Sell, 10100, 5));  // Outside the limit below, so it must not count.
+    const auto events = submit({3, Side::Buy, OrderType::Fok, 10000, 6});
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[1].type, EventType::Cancelled);
+    EXPECT_EQ(events[1].quantity, 6U);
+    EXPECT_EQ(book.quantity_at(Side::Sell, 10000), 5U);
+}
+
+TEST_F(OrderBookTest, ReplaceWithLowerQuantityKeepsPriority) {
+    submit(limit(1, Side::Buy, 10000, 10));
+    submit(limit(2, Side::Buy, 10000, 10));
+    EXPECT_EQ(replace({1, 3, 10000, 4})[0].type, EventType::Replaced);
+    EXPECT_EQ(book.quantity_at(Side::Buy, 10000), 14U);
+    EXPECT_EQ(submit(limit(4, Side::Sell, 10000, 4))[1].resting_id, 3U);
+    EXPECT_EQ(cancel(1)[0].reason, RejectReason::UnknownOrder);
+}
+
+TEST_F(OrderBookTest, ReplaceWithHigherQuantityLosesPriority) {
+    submit(limit(1, Side::Buy, 10000, 10));
+    submit(limit(2, Side::Buy, 10000, 10));
+    replace({1, 1, 10000, 11});
+    EXPECT_EQ(submit(limit(4, Side::Sell, 10000, 10))[1].resting_id, 2U);
+}
+
+TEST_F(OrderBookTest, ReplaceToCrossingPriceTrades) {
+    submit(limit(1, Side::Buy, 9900, 10));
+    submit(limit(2, Side::Sell, 10000, 4));
+    const auto events = replace({1, 3, 10000, 10});
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[1].type, EventType::Trade);
+    EXPECT_EQ(events[1].order_id, 3U);
+    EXPECT_EQ(book.best_bid(), 10000);
+    EXPECT_EQ(book.quantity_at(Side::Buy, 10000), 6U);
+}
+
+TEST_F(OrderBookTest, RejectedReplaceLeavesOrderUntouched) {
+    submit(limit(1, Side::Buy, 10000, 10));
+    submit(limit(2, Side::Buy, 10000, 10));
+    EXPECT_EQ(replace({9, 3, 10000, 5})[0].reason, RejectReason::UnknownOrder);
+    EXPECT_EQ(replace({1, 2, 10000, 5})[0].reason, RejectReason::DuplicateId);
+    EXPECT_EQ(replace({1, 3, 10000, 0})[0].reason, RejectReason::InvalidQuantity);
+    EXPECT_EQ(replace({1, 3, 0, 5})[0].reason, RejectReason::InvalidPrice);
+    EXPECT_EQ(book.quantity_at(Side::Buy, 10000), 20U);
+    EXPECT_EQ(submit(limit(4, Side::Sell, 10000, 1))[1].resting_id, 1U);
+}
+
 // A deliberately slow book: one vector in arrival order, scanned every time.
 // Simple enough to trust, so it serves as the reference for the real one.
 class ReferenceBook {
@@ -136,10 +198,42 @@ public:
             }
             return out;
         }
-        NewOrder order = std::get<NewOrder>(command);
+        if (const auto* r = std::get_if<ReplaceOrder>(&command)) {
+            const auto it = find(r->id);
+            if (it == orders_.end() || (r->new_id != r->id && find(r->new_id) != orders_.end())) {
+                out.push_back({.type = EventType::Rejected, .order_id = r->new_id, .resting_id = r->id,
+                               .price = r->price, .quantity = r->quantity,
+                               .reason = it == orders_.end() ? RejectReason::UnknownOrder : RejectReason::DuplicateId});
+                return out;
+            }
+            out.push_back({.type = EventType::Replaced, .order_id = r->new_id, .resting_id = r->id,
+                           .side = it->side, .price = r->price, .quantity = r->quantity});
+            const NewOrder changed{r->new_id, it->side, OrderType::Limit, r->price, r->quantity};
+            if (r->price == it->price && r->quantity <= it->quantity) {
+                *it = changed;
+            } else {
+                orders_.erase(it);
+                trade(changed, out);
+            }
+            return out;
+        }
+        const NewOrder order = std::get<NewOrder>(command);
         out.push_back({.type = EventType::Accepted, .order_id = order.id, .side = order.side,
                        .price = order.price, .quantity = order.quantity});
-        while (order.quantity > 0) {
+        trade(order, out);
+        return out;
+    }
+    [[nodiscard]] std::size_t size() const { return orders_.size(); }
+
+private:
+    void trade(NewOrder order, std::vector<Event>& out) {
+        std::uint64_t available = 0;
+        for (const NewOrder& o : orders_) {
+            const bool priced = order.side == Side::Buy ? o.price <= order.price : o.price >= order.price;
+            if (o.side != order.side && priced) available += o.quantity;
+        }
+        const bool killed = order.type == OrderType::Fok && available < order.quantity;
+        while (!killed && order.quantity > 0) {
             auto best = orders_.end();
             for (auto it = orders_.begin(); it != orders_.end(); ++it) {
                 if (it->side == order.side) continue;
@@ -163,11 +257,7 @@ public:
                                .price = order.price, .quantity = order.quantity});
             }
         }
-        return out;
     }
-    [[nodiscard]] std::size_t size() const { return orders_.size(); }
-
-private:
     std::vector<NewOrder>::iterator find(OrderId id) {
         return std::find_if(orders_.begin(), orders_.end(), [id](const NewOrder& o) { return o.id == id; });
     }
@@ -185,10 +275,17 @@ TEST(OrderBookRandomized, MatchesReferenceModel) {
         for (OrderId id = 1; id <= kCommands; ++id) {
             Command command;
             const int kind = pick(1, 100);
-            if (kind <= 30) {
+            if (kind <= 25) {
                 command = CancelOrder{static_cast<OrderId>(pick(1, static_cast<int>(id)))};
+            } else if (kind <= 40) {
+                const auto target = static_cast<OrderId>(pick(1, static_cast<int>(id)));
+                command = ReplaceOrder{target, pick(0, 3) ? id : static_cast<OrderId>(pick(1, static_cast<int>(id))),
+                                       pick(9990, 10010), static_cast<Quantity>(pick(1, 50))};
             } else {
-                const auto type = kind <= 85 ? OrderType::Limit : kind <= 93 ? OrderType::Ioc : OrderType::Market;
+                const auto type = kind <= 82   ? OrderType::Limit
+                                  : kind <= 88 ? OrderType::Ioc
+                                  : kind <= 94 ? OrderType::Fok
+                                               : OrderType::Market;
                 command = NewOrder{id, pick(0, 1) ? Side::Buy : Side::Sell, type,
                                    type == OrderType::Market ? 0 : pick(9990, 10010),
                                    static_cast<Quantity>(pick(1, 50))};

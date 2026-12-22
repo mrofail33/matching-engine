@@ -107,6 +107,19 @@ std::variant<Command, ParseError> parse(std::string_view message) {
         if (!id) return ParseError::InvalidValue;
         return Command{CancelOrder{*id}};
     }
+    if (*fields.msg_type == "G") {
+        if (!fields.orig_cl_ord_id || !fields.cl_ord_id || !fields.quantity || !fields.price) {
+            return ParseError::MissingField;
+        }
+        const auto id = parse_int<OrderId>(*fields.orig_cl_ord_id);
+        const auto new_id = parse_int<OrderId>(*fields.cl_ord_id);
+        const auto quantity = parse_int<Quantity>(*fields.quantity);
+        const auto price = parse_price(*fields.price);
+        if (!id || !new_id || !quantity || !price || fields.ord_type.value_or("2") != "2") {
+            return ParseError::InvalidValue;
+        }
+        return Command{ReplaceOrder{*id, *new_id, *price, *quantity}};
+    }
     if (*fields.msg_type != "D") return ParseError::UnsupportedMessage;
     if (!fields.cl_ord_id || !fields.side || !fields.quantity || !fields.ord_type) return ParseError::MissingField;
 
@@ -128,7 +141,9 @@ std::variant<Command, ParseError> parse(std::string_view message) {
         const auto price = parse_price(*fields.price);
         if (!price) return ParseError::InvalidValue;
         order.price = *price;
-        order.type = fields.tif == "3" ? OrderType::Ioc : OrderType::Limit;
+        order.type = fields.tif == "3"   ? OrderType::Ioc
+                     : fields.tif == "4" ? OrderType::Fok
+                                         : OrderType::Limit;
     } else {
         return ParseError::InvalidValue;
     }
@@ -154,7 +169,9 @@ std::string execution_report(const Event& event) {
         case EventType::Trade: add(150, "2"); break;
         case EventType::Cancelled: add(150, "4"); break;
         case EventType::Rejected: add(150, "8"); break;
+        case EventType::Replaced: add(150, "5"); break;
     }
+    if (event.type == EventType::Replaced) add(41, std::to_string(event.resting_id));
     if (event.type == EventType::Rejected) {
         constexpr std::string_view kReasons[] = {"none", "duplicate order id", "invalid quantity",
                                                  "invalid price", "unknown order"};
