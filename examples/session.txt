@@ -1,0 +1,7 @@
+# Two sellers rest at 101.00 and 101.05, then a buyer sweeps both levels.
+35=D|11=1|54=2|38=100|40=2|44=101.00
+35=D|11=2|54=2|38=100|40=2|44=101.05
+35=D|11=3|54=1|38=150|40=2|44=101.05
+# Cancel what is left of order 2, then try to cancel it again.
+35=F|11=4|41=2
+35=F|11=5|41=2
