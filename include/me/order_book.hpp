@@ -31,6 +31,11 @@ public:
     [[nodiscard]] std::optional<Price> best_bid() const;
     [[nodiscard]] std::optional<Price> best_ask() const;
     [[nodiscard]] std::uint64_t quantity_at(Side side, Price price) const;
+    [[nodiscard]] std::optional<Side> side_of(OrderId id) const {
+        const auto it = index_.find(id);
+        if (it == index_.end()) return std::nullopt;
+        return it->second.side;
+    }
     [[nodiscard]] std::size_t open_orders() const { return index_.size(); }
 
 private:

@@ -1,0 +1,30 @@
+name: Engine and gateway tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install C++ and PostgreSQL dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ libgtest-dev libpq-dev postgresql postgresql-client postgresql-common valgrind
+      - name: Build the book and durable gateway
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_GATEWAY=ON -DTEST_GATEWAY_DB=ON
+          cmake --build build -j2
+      - name: Run unit and integration tests in an isolated database
+        run: pg_virtualenv ctest --test-dir build -V --output-on-failure
+      - name: Check memory safety on the priority example
+        run: valgrind --leak-check=full --error-exitcode=99 ./build/matching_engine < examples/priority.txt
